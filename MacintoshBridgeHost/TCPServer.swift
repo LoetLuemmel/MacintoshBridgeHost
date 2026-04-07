@@ -429,42 +429,69 @@ class TCPServer {
 
         logDebug("Processing buffer (\(receiveBuffer.count) bytes)")
 
-        // Try length-prefixed first
+        // Try length-prefixed first (only if length looks reasonable, < 1MB)
         if receiveBuffer.count >= 4 {
             let length = receiveBuffer.prefix(4).withUnsafeBytes { $0.load(as: UInt32.self).bigEndian }
-            logDebug("Length-prefix check: expecting \(length) bytes, have \(receiveBuffer.count - 4)")
 
-            if receiveBuffer.count >= 4 + Int(length) {
-                let commandData = receiveBuffer.subdata(in: 4..<(4 + Int(length)))
-                receiveBuffer.removeFirst(4 + Int(length))
+            // Only treat as length-prefix if reasonable (< 1MB) - otherwise it's probably text
+            if length > 0 && length < 1_000_000 {
+                logDebug("Length-prefix check: expecting \(length) bytes, have \(receiveBuffer.count - 4)")
 
-                if let command = String(data: commandData, encoding: .utf8) {
-                    logDebug("Parsed length-prefixed message (\(commandData.count) bytes)")
-                    handleCommand(command)
-                } else {
-                    logWarning("Failed to decode command data as UTF-8")
-                    Logger.shared.logData("Failed data", data: commandData)
+                if receiveBuffer.count >= 4 + Int(length) {
+                    let commandData = receiveBuffer.subdata(in: 4..<(4 + Int(length)))
+                    receiveBuffer.removeFirst(4 + Int(length))
+
+                    // Try UTF-8 first, then MacRoman (classic Mac encoding)
+                    if let command = String(data: commandData, encoding: .utf8) {
+                        logDebug("Parsed length-prefixed message (\(commandData.count) bytes, UTF-8)")
+                        handleCommand(command)
+                    } else if let command = String(data: commandData, encoding: .macOSRoman) {
+                        logDebug("Parsed length-prefixed message (\(commandData.count) bytes, MacRoman)")
+                        handleCommand(command)
+                    } else {
+                        logWarning("Failed to decode command data as UTF-8 or MacRoman")
+                        Logger.shared.logData("Failed data", data: commandData)
+                    }
+                    return
                 }
-                return
             }
         }
 
         // Fallback: Look for line terminators (compatibility with Python client)
-        if let string = String(data: receiveBuffer, encoding: .utf8) {
-            if string.contains("\r\n\r\n") || string.contains("\n\n") {
-                let separator = string.contains("\r\n\r\n") ? "\r\n\r\n" : "\n\n"
+        // Try UTF-8 first, then MacRoman
+        var string: String?
+        var encoding = "UTF-8"
+        if let utf8 = String(data: receiveBuffer, encoding: .utf8) {
+            string = utf8
+        } else if let macRoman = String(data: receiveBuffer, encoding: .macOSRoman) {
+            string = macRoman
+            encoding = "MacRoman"
+        }
+
+        if let string = string {
+            // Mac uses CR (\r) as line ending, also check for \r\r
+            if string.contains("\r\n\r\n") || string.contains("\n\n") || string.contains("\r\r") {
+                let separator: String
+                if string.contains("\r\n\r\n") {
+                    separator = "\r\n\r\n"
+                } else if string.contains("\r\r") {
+                    separator = "\r\r"
+                } else {
+                    separator = "\n\n"
+                }
                 if let range = string.range(of: separator) {
                     let command = String(string[..<range.lowerBound])
                     let consumedBytes = receiveBuffer.count
                     receiveBuffer.removeAll()
-                    logDebug("Parsed terminated message (\(consumedBytes) bytes, separator: \(separator == "\r\n\r\n" ? "CRLF" : "LF"))")
+                    logDebug("Parsed terminated message (\(consumedBytes) bytes, \(encoding), separator: \(separator.debugDescription))")
                     handleCommand(command)
                 }
             } else {
-                logDebug("Waiting for message terminator (buffer: \(receiveBuffer.count) bytes)")
+                logDebug("Waiting for message terminator (buffer: \(receiveBuffer.count) bytes, \(encoding))")
             }
         } else {
-            logDebug("Buffer not valid UTF-8, waiting for more data")
+            logDebug("Buffer not valid UTF-8 or MacRoman, waiting for more data")
+            Logger.shared.logData("Unparseable buffer", data: receiveBuffer)
         }
     }
 
