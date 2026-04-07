@@ -219,6 +219,13 @@ class TCPServer {
                     if !command.isEmpty {
                         logInfo("Control command: \(command.prefix(50))...", event: .controlCommand)
                         self.controlReceiveBuffer.removeAll()
+
+                        // Handle local commands (not forwarded to Mac)
+                        if command.uppercased() == "SCREENSHOT" {
+                            self.handleControlScreenshot()
+                            return
+                        }
+
                         self.forwardCommandToMac(command)
                         // Don't close connection - wait for response to come back
                         return
@@ -242,6 +249,61 @@ class TCPServer {
                 self.startReceivingControl()
             }
         }
+    }
+
+    /// Handle SCREENSHOT command locally (capture Basilisk window)
+    private func handleControlScreenshot() {
+        logInfo("Control screenshot requested", event: .controlCommand)
+
+        let screenCapture = ScreenCapture()
+
+        guard let image = screenCapture.captureBasiliskWindow() else {
+            logError("Could not capture Basilisk II window")
+            sendControlResponse("ERROR: Could not capture Basilisk II window\n")
+            return
+        }
+
+        guard let imageData = screenCapture.getImageData(image, format: .png) else {
+            logError("Could not encode image to PNG")
+            sendControlResponse("ERROR: Could not encode image\n")
+            return
+        }
+
+        logInfo("Screenshot captured: \(imageData.count) bytes")
+
+        // Send image with header: SCREENSHOT:<length>\r\n<data>
+        let header = "SCREENSHOT:\(imageData.count)\r\n"
+        guard let headerData = header.data(using: .utf8) else {
+            sendControlResponse("ERROR: Internal error\n")
+            return
+        }
+
+        var responseData = Data()
+        responseData.append(headerData)
+        responseData.append(imageData)
+
+        sendControlData(responseData)
+    }
+
+    /// Send binary data back to control client
+    private func sendControlData(_ data: Data) {
+        guard controlConnection != nil else {
+            logWarning("No control connection to send data to")
+            return
+        }
+
+        logInfo("Sending control data: \(data.count) bytes", event: .controlResponse)
+
+        controlConnection?.send(content: data, completion: .contentProcessed { [weak self] error in
+            if let error = error {
+                logError("Failed to send control data: \(error)")
+            } else {
+                Logger.shared.recordBytesSent(data.count)
+                logDebug("Control data sent (\(data.count) bytes)")
+            }
+            self?.controlConnection?.cancel()
+            self?.controlConnection = nil
+        })
     }
 
     /// Forward a command from control port to the connected Mac client
